@@ -2,16 +2,29 @@ name: Friend Circle Lite
 
 on:
   schedule:
-    - cron: "0 */4 * * *"
+    - cron: "22 */4 * * *"
   workflow_dispatch:
 
 env:
   TZ: Asia/Shanghai
+  PAGE_BRANCH: page
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+concurrency:
+  group: friend-circle-lite-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  quality-checks:
+    uses: ./.github/workflows/ci.yml
+
   friend-circle-lite:
+    needs: quality-checks
     runs-on: ubuntu-latest
-    continue-on-error: true  # 添加这行，即使出错也继续执行
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
 
     steps:
     - name: Pull Latest Repository
@@ -52,14 +65,15 @@ jobs:
     - name: Check RSS feeds
       env:
         SMTP_PWD: ${{ secrets.SMTP_PWD }}
+        PROXY_URL: ${{ secrets.PROXY_URL }}
         FCL_REPO: ${{ github.repository }}
+        FCL_CONFIG_OVERRIDES: ${{ vars.FCL_CONFIG_OVERRIDES }}
       run: |
         echo "Checking RSS feeds..."
-        python run.py || echo "⚠️ 警告: 执行过程中出现错误，但继续运行"
-        ls ./temp || echo "无法列出temp目录内容"
+        python run.py
+        ls ./temp
     
     - name: Upload temp file as artifact
-      if: always()  # 即使前面步骤失败也上传
       uses: actions/upload-artifact@v4
       with:
         name: 'temp'
@@ -67,32 +81,33 @@ jobs:
         retention-days: 30
 
     - name: git config
-      if: success() || failure()  # 即使失败也尝试提交（如果文件存在）
       run: |
         git config --global user.name 'github-actions[bot]'
         git config --global user.email 'github-actions[bot]@users.noreply.github.com'
 
-    - name: Commit changes
-      if: success() || failure()  # 尝试提交，但不会因为缺少文件而整体失败
+    - name: Build static publish directory
       run: |
-        mkdir -p pages
-        # 复制 main 整个文件夹到 pages 目录
-        cp -rf main pages/ 2>/dev/null || true
-        # 复制其他文件到 pages 目录
-        cp -f ./static/index.html ./static/readme.md ./static/favicon.ico ./static/bg-light.webp ./temp/cache.json ./static/bg-dark.webp all.json errors.json edgeone.json pages/ 2>/dev/null || true
-        cd pages
-        # 检查是否有文件需要提交
-        if [ -n "$(git status --porcelain)" ]; then
-          git init
-          git add .
-          git commit -m "⏱️ $(date +"%Y年%m月%d日-%H时%M分") GitHub Actions定时更新" || echo "没有需要提交的更改"
-          git push --force https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git HEAD:page || echo "推送失败，但继续执行"
-        else
-          echo "没有文件变更，跳过提交"
+        mkdir pages
+        cp -r main ./static/edgeone.json ./static/_headers ./static/index.html ./static/readme.md ./static/favicon.ico ./static/bg-light.webp ./static/bg-dark.webp all.json link.json errors.json pages/
+
+    - name: Publish static assets to branches
+      run: |
+        published_tree=""
+        if git fetch origin "${PAGE_BRANCH}:refs/remotes/origin/${PAGE_BRANCH}"; then
+          published_tree=$(git rev-parse "origin/${PAGE_BRANCH}^{tree}")
         fi
+        cd pages
+        git init
+        git add .
+        generated_tree=$(git write-tree)
+        if [ -n "$published_tree" ] && [ "$generated_tree" = "$published_tree" ]; then
+          echo "No static asset changes; skipping page branch update."
+          exit 0
+        fi
+        git commit -m "⏱️ $(date +"%Y年%m月%d日-%H时%M分") GitHub Actions定时更新"
+        git push --force https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git HEAD:${{ env.PAGE_BRANCH }}
 
     - name: Delete Workflow Runs
-      if: always()  # 无论前面是否成功都执行清理
       uses: Mattraks/delete-workflow-runs@v2
       with:
         retain_days: 30
@@ -105,5 +120,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      contents: read
     steps:
       - uses: liskin/gh-workflow-keepalive@v1
+        with:
+          GITHUB_TOKEN: ${{ github.token }}
+        env:
+          GH_TOKEN: ${{ github.token }}
